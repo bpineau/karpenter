@@ -27,6 +27,7 @@ var migrated = []scenarioLevels{
 	nodepoolsDiverseLevels,
 	nodepoolsTargetedLevels,
 	topologyHostnameLevels,
+	topologyWideLevels,
 }
 
 func withMigrated(base perf.Levels, pick func(scenarioLevels) perf.Levels) perf.Levels {
