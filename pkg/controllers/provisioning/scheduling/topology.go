@@ -60,9 +60,10 @@ type Topology struct {
 	domainGroups map[string]TopologyDomainGroup
 	// excludedPods are the pod UIDs of pods that are excluded from counting.  This is used so we can simulate
 	// moving pods to prevent them from being double counted.
-	excludedPods sets.Set[string]
-	cluster      *state.Cluster
-	stateNodes   []*state.StateNode
+	excludedPods          sets.Set[string]
+	cluster               *state.Cluster
+	stateNodes            []*state.StateNode
+	stateNodeRequirements []scheduling.Requirements
 	// departing are the pods leaving a returning node, which comes back without them.
 	departing sets.Set[types.UID]
 }
@@ -395,13 +396,13 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	// scheduled to them already
 	// Note: long term we should handle this when constructing the domain groups, but that would require domain groups
 	// to handle affinity in addition to taints / tolerations.
-	for _, n := range t.stateNodes {
+	for i, n := range t.stateNodes {
 		// ignore state nodes which are tracking in-flight NodeClaims
 		if n.Node == nil {
 			continue
 		}
 		// ignore the node if it doesn't match the topology group
-		if !tg.nodeFilter.Matches(n.Node.Spec.Taints, scheduling.NewLabelRequirements(n.Node.Labels)) {
+		if !tg.nodeFilter.Matches(n.Node.Spec.Taints, t.stateNodeLabelRequirements(i)) {
 			continue
 		}
 		domain, exists := n.Labels()[tg.Key]
@@ -639,4 +640,14 @@ func mapOperator(operator metav1.LabelSelectorOperator) selection.Operator {
 
 func IgnoredForTopology(p *corev1.Pod) bool {
 	return !pod.IsScheduled(p) || pod.IsTerminal(p) || pod.IsTerminating(p)
+}
+
+func (t *Topology) stateNodeLabelRequirements(i int) scheduling.Requirements {
+	if t.stateNodeRequirements == nil {
+		t.stateNodeRequirements = make([]scheduling.Requirements, len(t.stateNodes))
+	}
+	if t.stateNodeRequirements[i] == nil {
+		t.stateNodeRequirements[i] = scheduling.NewLabelRequirements(t.stateNodes[i].Node.Labels)
+	}
+	return t.stateNodeRequirements[i]
 }
