@@ -220,7 +220,16 @@ func hashSelector(selector *metav1.LabelSelector) uint64 {
 	var selectorHash uint64
 	if selector != nil {
 		for i := range selector.MatchExpressions {
-			expressionHashes.Insert(lo.Must(hashstructure.Hash(selector.MatchExpressions[i], hashstructure.FormatV2, &hashstructure.HashOptions{SlicesAsSets: true})))
+			expr := selector.MatchExpressions[i]
+			expressionHashes.Insert(lo.Must(hashstructure.Hash(struct {
+				Key      string
+				Operator metav1.LabelSelectorOperator
+				Values   sets.Set[string]
+			}{
+				Key:      expr.Key,
+				Operator: expr.Operator,
+				Values:   sets.New(expr.Values...),
+			}, hashstructure.FormatV2, nil)))
 		}
 		selectorHash = lo.Must(hashstructure.Hash(selector.MatchLabels, hashstructure.FormatV2, nil))
 	}
