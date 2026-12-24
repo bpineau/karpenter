@@ -3259,6 +3259,102 @@ var _ = Describe("Topology", func() {
 			// pod with anti-affinity rules that prevent it from scheduling
 			ExpectNotScheduled(ctx, env.Client, affPod)
 		})
+		It("should not prune tainted domains for pod anti-affinity based on another pod's tolerations", func() {
+			affLabels := map[string]string{"security": "s-taint"}
+			anti := []corev1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: affLabels},
+				TopologyKey:   corev1.LabelTopologyZone,
+			}}
+			npA := test.NodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Requirements: []v1.NodeSelectorRequirementWithMinValues{{
+								Key:      corev1.LabelTopologyZone,
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{"test-zone-1"},
+							}},
+						},
+					},
+				},
+			})
+			npB := test.NodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Taints: []corev1.Taint{{Key: "dedicated", Value: "b", Effect: corev1.TaintEffectNoSchedule}},
+							Requirements: []v1.NodeSelectorRequirementWithMinValues{{
+								Key:      corev1.LabelTopologyZone,
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{"test-zone-2"},
+							}},
+						},
+					},
+				},
+			})
+			ExpectApplied(ctx, env.Client, npA, npB)
+
+			// pod-1 has no tolerations and sorts first so it creates the shared anti-affinity TopologyGroup first.
+			// pod-2 tolerates npB's taint and must still be able to schedule in test-zone-2.
+			pod1 := test.UnschedulablePod(test.PodOptions{
+				ObjectMeta:           metav1.ObjectMeta{Name: "pod-1-no-tol", Labels: affLabels},
+				PodAntiRequirements:  anti,
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
+			})
+			pod2 := test.UnschedulablePod(test.PodOptions{
+				ObjectMeta:           metav1.ObjectMeta{Name: "pod-2-with-tol", Labels: affLabels},
+				PodAntiRequirements:  anti,
+				Tolerations:          []corev1.Toleration{{Key: "dedicated", Value: "b", Effect: corev1.TaintEffectNoSchedule}},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod1, pod2)
+			n1 := ExpectScheduled(ctx, env.Client, pod1)
+			n2 := ExpectScheduled(ctx, env.Client, pod2)
+			Expect(n1.Labels[corev1.LabelTopologyZone]).To(Equal("test-zone-1"))
+			Expect(n2.Labels[corev1.LabelTopologyZone]).To(Equal("test-zone-2"))
+		})
+		It("should not pick a tainted-only zone when bootstrapping self pod affinity", func() {
+			makeIT := func(name string, zones ...string) *cloudprovider.InstanceType {
+				var offerings []cloudprovider.Offering
+				for _, z := range zones {
+					offerings = append(offerings, cloudprovider.Offering{
+						Available:    true,
+						Compatible:   true,
+						Price:        1,
+						Requirements: pscheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: z}),
+					})
+				}
+				return fake.NewInstanceType(name, fake.WithOfferings(offerings...))
+			}
+			npUntainted := test.NodePool()
+			npTainted := test.NodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Template: v1.NodeClaimTemplate{
+						Spec: v1.NodeClaimTemplateSpec{
+							Taints: []corev1.Taint{{Key: "dedicated", Value: "b", Effect: corev1.TaintEffectNoSchedule}},
+						},
+					},
+				},
+			})
+			cloudProvider.InstanceTypesForNodePool[npUntainted.Name] = []*cloudprovider.InstanceType{makeIT("it-a", "zone-a1", "zone-a2", "zone-a3")}
+			cloudProvider.InstanceTypesForNodePool[npTainted.Name] = []*cloudprovider.InstanceType{makeIT("it-b", "zone-b1", "zone-b2", "zone-b3")}
+			ExpectApplied(ctx, env.Client, npUntainted, npTainted)
+
+			for i := range 20 {
+				l := map[string]string{"app": fmt.Sprintf("self-aff-%d", i)}
+				pod := test.UnschedulablePod(test.PodOptions{
+					ObjectMeta: metav1.ObjectMeta{Labels: l},
+					PodRequirements: []corev1.PodAffinityTerm{{
+						LabelSelector: &metav1.LabelSelector{MatchLabels: l},
+						TopologyKey:   corev1.LabelTopologyZone,
+					}},
+				})
+				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
+				n := ExpectScheduled(ctx, env.Client, pod)
+				Expect(n.Labels[corev1.LabelTopologyZone]).To(HavePrefix("zone-a"))
+				ExpectDeleted(ctx, env.Client, pod)
+			}
+		})
 		It("should not violate pod anti-affinity on zone (Schrödinger)", func() {
 			affLabels := map[string]string{"security": "s2"}
 			anti := []corev1.PodAffinityTerm{{

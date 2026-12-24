@@ -84,9 +84,14 @@ func NewTopologyGroup(
 	affinityPolicy *corev1.NodeInclusionPolicy,
 	domainGroup TopologyDomainGroup,
 ) *TopologyGroup {
-	// the nil *TopologyNodeFilter always passes which is what we need for affinity/anti-affinity
+	// For pod anti-affinity, set TaintPolicy to Ignore so domain seeding does not prune tainted
+	// NodePools using the first pod's tolerations (shared groups do not hash tolerations, and
+	// anti-affinity returns all empty domains so untolerated zones do not hurt pods without
+	// tolerations). Pod affinity keeps the default taint filtering because self-affinity
+	// bootstrapping picks a single domain at random from t.domains.
 	var nodeFilter TopologyNodeFilter
-	if topologyType == TopologyTypeSpread {
+	switch topologyType {
+	case TopologyTypeSpread:
 		nodeTaintsPolicy := corev1.NodeInclusionPolicyIgnore
 		if taintPolicy != nil {
 			nodeTaintsPolicy = *taintPolicy
@@ -96,6 +101,8 @@ func NewTopologyGroup(
 			nodeAffinityPolicy = *affinityPolicy
 		}
 		nodeFilter = MakeTopologyNodeFilter(pod, nodeTaintsPolicy, nodeAffinityPolicy)
+	case TopologyTypePodAntiAffinity:
+		nodeFilter = TopologyNodeFilter{TaintPolicy: corev1.NodeInclusionPolicyIgnore}
 	}
 
 	selector, err := metav1.LabelSelectorAsSelector(labelSelector)

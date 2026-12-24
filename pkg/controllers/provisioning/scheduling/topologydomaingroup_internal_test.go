@@ -77,4 +77,20 @@ var _ = Describe("TopologyDomainGroup Internals", func() {
 			}
 		}
 	})
+	It("should include tainted domains for pod anti-affinity groups regardless of the creating pod's tolerations", func() {
+		dg := NewTopologyDomainGroup()
+		dg.Insert("zone-a", &topologyNodePool{})
+		dg.Insert("zone-b", &topologyNodePool{
+			taints: []corev1.Taint{{Key: "dedicated", Value: "b", Effect: corev1.TaintEffectNoSchedule}},
+		})
+		pod := test.Pod()
+		anti := NewTopologyGroup(TopologyTypePodAntiAffinity, corev1.LabelTopologyZone, pod, nil, &metav1.LabelSelector{}, 1, nil, nil, nil, dg)
+		Expect(anti.domains).To(HaveKey("zone-a"))
+		Expect(anti.domains).To(HaveKey("zone-b"))
+
+		// Pod affinity keeps filtering tainted domains so self-affinity bootstrapping does not pick an unusable zone.
+		aff := NewTopologyGroup(TopologyTypePodAffinity, corev1.LabelTopologyZone, pod, nil, &metav1.LabelSelector{}, 1, nil, nil, nil, dg)
+		Expect(aff.domains).To(HaveKey("zone-a"))
+		Expect(aff.domains).ToNot(HaveKey("zone-b"))
+	})
 })
