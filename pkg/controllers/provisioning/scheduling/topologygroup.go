@@ -69,7 +69,13 @@ type TopologyGroup struct {
 	// Index
 	owners       map[types.UID]struct{} // Pods that have this topology as a scheduling rule
 	domains      map[string]int32       // TODO(ellistarn) explore replacing with a minheap
-	emptyDomains sets.Set[string]       // domains for which we know that no pod exists
+	emptyDomains sets.Set[string]       // domains for which we know that no pod exists (nil when sparse)
+
+	// When non-nil, this group represents a sparse kubernetes.io/hostname topology:
+	// domains stores only occupied (count > 0) hostnames, emptyDomains is nil, and
+	// knownHostnames is shared across all sparse hostname groups on the parent Topology.
+	knownHostnames        map[string]bool
+	sparseHostnameAllowed func(hostname string) bool
 }
 
 func NewTopologyGroup(
@@ -120,6 +126,19 @@ func NewTopologyGroup(
 	return tg
 }
 
+func (t *TopologyGroup) enableSparseHostnames(knownHostnames map[string]bool, allowed func(string) bool) {
+	t.knownHostnames = knownHostnames
+	t.sparseHostnameAllowed = allowed
+	t.emptyDomains = nil
+}
+
+func (t *TopologyGroup) hasNoOccupiedDomains() bool {
+	if t.knownHostnames != nil {
+		return len(t.domains) == 0
+	}
+	return len(t.domains) == len(t.emptyDomains)
+}
+
 func (t *TopologyGroup) addDomains(pod *corev1.Pod, domainGroup TopologyDomainGroup) {
 	domainGroup.ForEachDomain(pod, t.nodeFilter, func(domain string) {
 		t.domains[domain] = 0
@@ -145,7 +164,9 @@ func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling
 func (t *TopologyGroup) Record(domains ...string) {
 	for _, domain := range domains {
 		t.domains[domain]++
-		t.emptyDomains.Delete(domain)
+		if t.emptyDomains != nil {
+			t.emptyDomains.Delete(domain)
+		}
 	}
 }
 
@@ -157,6 +178,12 @@ func (t *TopologyGroup) Counts(pod *corev1.Pod, taints []corev1.Taint, requireme
 
 // Register ensures that the topology is aware of the given domain names.
 func (t *TopologyGroup) Register(domains ...string) {
+	if t.knownHostnames != nil {
+		for _, domain := range domains {
+			t.knownHostnames[domain] = true
+		}
+		return
+	}
 	for _, domain := range domains {
 		if _, ok := t.domains[domain]; !ok {
 			t.domains[domain] = 0
@@ -168,7 +195,9 @@ func (t *TopologyGroup) Register(domains ...string) {
 func (t *TopologyGroup) Unregister(domains ...string) {
 	for _, domain := range domains {
 		delete(t.domains, domain)
-		t.emptyDomains.Delete(domain)
+		if t.emptyDomains != nil {
+			t.emptyDomains.Delete(domain)
+		}
 	}
 }
 
@@ -260,38 +289,55 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 	// this is going to be more efficient to iterate through
 	// This is particularly useful when considering the hostname topology key that can have a
 	// lot of t.domains but only a single nodeDomain
-	if nodeDomains.Operator() == corev1.NodeSelectorOpIn {
-		for _, domain := range nodeDomains.Values() {
-			if count, ok := t.domains[domain]; ok {
-				if selfSelecting {
-					count++
+	consider := func(domain string, count int32) {
+		if selfSelecting {
+			count++
+		}
+		if count-min <= t.maxSkew {
+			validDomains.Insert(domain)
+			if count < minCount {
+				minDomain = domain
+				minCount = count
+			}
+		}
+	}
+	if t.knownHostnames != nil {
+		if nodeDomains.Operator() == corev1.NodeSelectorOpIn {
+			for _, domain := range nodeDomains.Values() {
+				if count, ok := t.domains[domain]; ok {
+					consider(domain, count)
+				} else if _, known := t.knownHostnames[domain]; known && (t.sparseHostnameAllowed == nil || t.sparseHostnameAllowed(domain)) {
+					consider(domain, 0)
 				}
-				if count-min <= t.maxSkew {
-					validDomains.Insert(domain)
-					if count < minCount {
-						minDomain = domain
-						minCount = count
-					}
+			}
+		} else {
+			for domain, count := range t.domains {
+				if nodeDomains.Has(domain) {
+					consider(domain, count)
+				}
+			}
+			for domain := range t.knownHostnames {
+				if _, occupied := t.domains[domain]; occupied {
+					continue
+				}
+				if nodeDomains.Has(domain) && (t.sparseHostnameAllowed == nil || t.sparseHostnameAllowed(domain)) {
+					consider(domain, 0)
 				}
 			}
 		}
+	} else if nodeDomains.Operator() == corev1.NodeSelectorOpIn {
+		for _, domain := range nodeDomains.Values() {
+			if count, ok := t.domains[domain]; ok {
+				consider(domain, count)
+			}
+		}
 	} else {
-		for domain := range t.domains {
+		for domain, count := range t.domains {
 			// but we can only choose from the node domains
 			if nodeDomains.Has(domain) {
 				// comment from kube-scheduler regarding the viable choices to schedule to based on skew is:
 				// 'existing matching num' + 'if self-match (1 or 0)' - 'global min matching num' <= 'maxSkew'
-				count := t.domains[domain]
-				if selfSelecting {
-					count++
-				}
-				if count-min <= t.maxSkew {
-					validDomains.Insert(domain)
-					if count < minCount {
-						minDomain = domain
-						minCount = count
-					}
-				}
+				consider(domain, count)
 			}
 		}
 	}
@@ -338,7 +384,7 @@ func (t *TopologyGroup) nextDomainAffinity(pod *corev1.Pod, podDomains *scheduli
 			options.Insert(hostName)
 			return options
 		}
-		if t.selects(pod) && (len(t.domains) == len(t.emptyDomains) || !t.anyCompatiblePodDomain(podDomains)) {
+		if t.selects(pod) && (t.hasNoOccupiedDomains() || !t.anyCompatiblePodDomain(podDomains)) {
 			options.Insert(hostName)
 			return options
 		}
@@ -368,23 +414,38 @@ func (t *TopologyGroup) nextDomainAffinity(pod *corev1.Pod, podDomains *scheduli
 
 	// If pod is self-selecting and no pod has been scheduled yet OR the pods that have scheduled are
 	// incompatible with our podDomains, we can pick a domain at random to bootstrap scheduling.
-	if t.selects(pod) && (len(t.domains) == len(t.emptyDomains) || !t.anyCompatiblePodDomain(podDomains)) {
+	if t.selects(pod) && (t.hasNoOccupiedDomains() || !t.anyCompatiblePodDomain(podDomains)) {
 		// First try to find a domain that is within the intersection of pod/node domains. In the case of an in-flight node
 		// this causes us to pick the domain that the existing in-flight node is already in if possible instead of picking
 		// a random viable domain.
 		intersected := podDomains.Intersection(nodeDomains)
-		for domain := range t.domains {
-			if intersected.Has(domain) {
-				options.Insert(domain)
-				break
+		if t.knownHostnames != nil {
+			for domain := range t.knownHostnames {
+				if intersected.Has(domain) {
+					options.Insert(domain)
+					break
+				}
 			}
-		}
+			for domain := range t.knownHostnames {
+				if podDomains.Has(domain) {
+					options.Insert(domain)
+					break
+				}
+			}
+		} else {
+			for domain := range t.domains {
+				if intersected.Has(domain) {
+					options.Insert(domain)
+					break
+				}
+			}
 
-		// and if there are no node domains, just return the first random domain that is viable
-		for domain := range t.domains {
-			if podDomains.Has(domain) {
-				options.Insert(domain)
-				break
+			// and if there are no node domains, just return the first random domain that is viable
+			for domain := range t.domains {
+				if podDomains.Has(domain) {
+					options.Insert(domain)
+					break
+				}
 			}
 		}
 	}
@@ -417,6 +478,23 @@ func (t *TopologyGroup) nextDomainAntiAffinity(podDomains, nodeDomains *scheduli
 		hostName := nodeDomains.Values()[0]
 		if t.domains[hostName] == 0 { // t.domains[hostName] produces a 0 value for new NodeClaims
 			options.Insert(hostName)
+		}
+		return options
+	}
+
+	if t.knownHostnames != nil {
+		if nodeDomains.Operator() == corev1.NodeSelectorOpIn && nodeDomains.Len() < len(t.knownHostnames) {
+			for _, domain := range nodeDomains.Values() {
+				if _, known := t.knownHostnames[domain]; known && t.domains[domain] == 0 && podDomains.Has(domain) {
+					options.Insert(domain)
+				}
+			}
+		} else {
+			for domain := range t.knownHostnames {
+				if t.domains[domain] == 0 && nodeDomains.Has(domain) && podDomains.Has(domain) {
+					options.Insert(domain)
+				}
+			}
 		}
 		return options
 	}

@@ -66,6 +66,13 @@ type Topology struct {
 	stateNodeRequirements []scheduling.Requirements
 	// departing are the pods leaving a returning node, which comes back without them.
 	departing sets.Set[types.UID]
+	// knownHostnames holds every hostname domain visible to this ephemeral Topology
+	// (seeded lazily from stateNodes with value false, and updated to true on Register).
+	// Shared across sparse hostname TopologyGroups so each group stores only occupied hostnames.
+	knownHostnames map[string]bool
+	// nonSparseByKey indexes non-sparse TopologyGroups (forward and inverse) by Key so
+	// Register and Unregister skip sparse hostname groups in O(1).
+	nonSparseByKey map[string][]*TopologyGroup
 }
 
 func NewTopology(
@@ -88,6 +95,7 @@ func NewTopology(
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
 		departing:             sets.New[types.UID](),
+		nonSparseByKey:        map[string][]*TopologyGroup{},
 	}
 	for _, n := range stateNodes {
 		t.departing.Insert(lo.Values(n.RebootDepartingPods())...)
@@ -198,11 +206,14 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 		hash := tg.Hash()
 		// Avoid recomputing topology counts if we've already seen this group
 		if existing, ok := t.topologyGroups[hash]; !ok {
-			tg.addDomains(p, t.domainGroups[tg.Key])
+			t.initTopologyGroup(p, tg)
 			if err := t.countDomains(ctx, tg); err != nil {
 				return err
 			}
 			t.topologyGroups[hash] = tg
+			if tg.knownHostnames == nil {
+				t.nonSparseByKey[tg.Key] = append(t.nonSparseByKey[tg.Key], tg)
+			}
 		} else {
 			tg = existing
 		}
@@ -300,29 +311,31 @@ func (t *Topology) GetTopologyZoneConstraints(p *corev1.Pod, podRequirements sch
 
 // Register is used to register a domain as available across topologies for the given topology key.
 func (t *Topology) Register(topologyKey string, domain string) {
-	for _, tg := range t.topologyGroups {
-		if tg.Key == topologyKey {
-			tg.Register(domain)
-		}
+	if topologyKey == corev1.LabelHostname && t.knownHostnames != nil {
+		t.knownHostnames[domain] = true
 	}
-	for _, tg := range t.inverseTopologyGroups {
-		if tg.Key == topologyKey {
-			tg.Register(domain)
-		}
+	for _, tg := range t.nonSparseByKey[topologyKey] {
+		tg.Register(domain)
 	}
 }
 
 // Unregister is used to unregister a domain as available across topologies for the given topology key.
 func (t *Topology) Unregister(topologyKey string, domain string) {
-	for _, topology := range t.topologyGroups {
-		if topology.Key == topologyKey {
-			topology.Unregister(domain)
+	if topologyKey == corev1.LabelHostname && t.knownHostnames != nil {
+		delete(t.knownHostnames, domain)
+		for _, tg := range t.topologyGroups {
+			if tg.knownHostnames != nil {
+				delete(tg.domains, domain)
+			}
+		}
+		for _, tg := range t.inverseTopologyGroups {
+			if tg.knownHostnames != nil {
+				delete(tg.domains, domain)
+			}
 		}
 	}
-	for _, topology := range t.inverseTopologyGroups {
-		if topology.Key == topologyKey {
-			topology.Unregister(domain)
-		}
+	for _, topology := range t.nonSparseByKey[topologyKey] {
+		topology.Unregister(domain)
 	}
 }
 
@@ -364,8 +377,11 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 
 		hash := tg.Hash()
 		if existing, ok := t.inverseTopologyGroups[hash]; !ok {
-			tg.addDomains(pod, t.domainGroups[tg.Key])
+			t.initTopologyGroup(pod, tg)
 			t.inverseTopologyGroups[hash] = tg
+			if tg.knownHostnames == nil {
+				t.nonSparseByKey[tg.Key] = append(t.nonSparseByKey[tg.Key], tg)
+			}
 		} else {
 			tg = existing
 		}
@@ -393,25 +409,28 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	}
 
 	// capture new domain values from existing nodes that may not have any pods selected by the topology group
-	// scheduled to them already
+	// scheduled to them already. Sparse hostname groups share t.knownHostnames instead of materializing a
+	// dense zero-entry map per group.
 	// Note: long term we should handle this when constructing the domain groups, but that would require domain groups
 	// to handle affinity in addition to taints / tolerations.
-	for i, n := range t.stateNodes {
-		// ignore state nodes which are tracking in-flight NodeClaims
-		if n.Node == nil {
-			continue
-		}
-		// ignore the node if it doesn't match the topology group
-		if !tg.nodeFilter.Matches(n.Node.Spec.Taints, t.stateNodeLabelRequirements(i)) {
-			continue
-		}
-		domain, exists := n.Labels()[tg.Key]
-		if !exists {
-			continue
-		}
-		if _, ok := tg.domains[domain]; !ok {
-			tg.domains[domain] = 0
-			tg.emptyDomains.Insert(domain)
+	if tg.knownHostnames == nil {
+		for i, n := range t.stateNodes {
+			// ignore state nodes which are tracking in-flight NodeClaims
+			if n.Node == nil {
+				continue
+			}
+			// ignore the node if it doesn't match the topology group
+			if !tg.nodeFilter.Matches(n.Node.Spec.Taints, t.stateNodeLabelRequirements(i)) {
+				continue
+			}
+			domain, exists := n.Labels()[tg.Key]
+			if !exists {
+				continue
+			}
+			if _, ok := tg.domains[domain]; !ok {
+				tg.domains[domain] = 0
+				tg.emptyDomains.Insert(domain)
+			}
 		}
 	}
 
@@ -650,4 +669,59 @@ func (t *Topology) stateNodeLabelRequirements(i int) scheduling.Requirements {
 		t.stateNodeRequirements[i] = scheduling.NewLabelRequirements(t.stateNodes[i].Node.Labels)
 	}
 	return t.stateNodeRequirements[i]
+}
+
+// initTopologyGroup either attaches a new TopologyGroup to the shared sparse hostname set
+// or seeds its dense domains from domainGroups. Callers index dense groups in nonSparseByKey
+// only after countDomains succeeds so failed updates do not leak into the index.
+func (t *Topology) initTopologyGroup(p *corev1.Pod, tg *TopologyGroup) {
+	if tg.Key == corev1.LabelHostname && len(t.domainGroups[corev1.LabelHostname]) == 0 {
+		tg.enableSparseHostnames(t.ensureKnownHostnames(), t.sparseHostnameFilter(tg))
+		return
+	}
+	tg.addDomains(p, t.domainGroups[tg.Key])
+}
+
+func (t *Topology) ensureKnownHostnames() map[string]bool {
+	if t.knownHostnames == nil {
+		t.knownHostnames = make(map[string]bool, len(t.stateNodes))
+		for _, n := range t.stateNodes {
+			if n.Node == nil {
+				continue
+			}
+			if host, ok := n.Labels()[corev1.LabelHostname]; ok {
+				t.knownHostnames[host] = false
+			}
+		}
+	}
+	return t.knownHostnames
+}
+
+// sparseHostnameFilter returns a read-only predicate for the rare multi-hostname slow path in
+// nextDomainTopologySpread when a spread group carries a non-trivial nodeFilter. It returns nil
+// when every known hostname is unconditionally eligible.
+func (t *Topology) sparseHostnameFilter(tg *TopologyGroup) func(string) bool {
+	if tg.Type != TopologyTypeSpread {
+		return nil
+	}
+	if tg.nodeFilter.TaintPolicy != corev1.NodeInclusionPolicyHonor &&
+		(tg.nodeFilter.AffinityPolicy != corev1.NodeInclusionPolicyHonor || len(tg.nodeFilter.Requirements) == 0) {
+		return nil
+	}
+	return func(hostname string) bool {
+		// Explicitly registered hostnames bypass nodeFilter, matching dense Register semantics.
+		if t.knownHostnames[hostname] {
+			return true
+		}
+		for _, n := range t.stateNodes {
+			if n.Node == nil {
+				continue
+			}
+			if n.Labels()[corev1.LabelHostname] == hostname &&
+				tg.nodeFilter.Matches(n.Node.Spec.Taints, scheduling.NewLabelRequirements(n.Node.Labels)) {
+				return true
+			}
+		}
+		return false
+	}
 }
